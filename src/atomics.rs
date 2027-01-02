@@ -1,7 +1,7 @@
 use std::marker::PhantomData;
 use std::ptr::{eq, null, null_mut, NonNull};
 use std::sync::atomic::AtomicPtr;
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::Ordering::{Release, SeqCst};
 
 use crate::smart_ptrs::{find_inner_ptr, ArcInner, Guard, CTX};
 use crate::Arc;
@@ -63,7 +63,13 @@ impl<T: 'static> AtomicArc<T> {
     /// Loads a [`Guard`], which allows the pointed-to value to be accessed. `None` indicates that
     /// the inner atomic pointer is null.
     pub fn load(&self) -> Option<Guard<'static, T>> {
-        let guard = CTX.with_borrow(|ctx| ctx.load(&self.ptr, 1))?;
+        self.protect_actual(self.ptr.load(SeqCst))
+    }
+
+    #[inline]
+    fn protect_actual(&self, actual: *mut ArcInner<T>) -> Option<Guard<'static, T>> {
+        let ptr = NonNull::new(actual)?;
+        let guard = CTX.with(|ctx| ctx.protect(&self.ptr, ptr, 1))?;
         Some(Guard { guard })
     }
 
@@ -122,18 +128,7 @@ impl<T: 'static> CompareExchange<T, &Guard<'static, T>> for AtomicArc<T> {
                     }
                     Ok(())
                 }
-                Err(actual) => {
-                    if let Some(ptr) = NonNull::new(actual) {
-                        let mut opt = None;
-                        let loaded = CTX.with_borrow(|ctx| ctx.protect(&self.ptr, ptr, 1));
-                        if let Some(guard) = loaded {
-                            opt = Some(Guard { guard })
-                        }
-                        Err(opt)
-                    } else {
-                        Err(None)
-                    }
-                }
+                Err(actual) => Err(self.protect_actual(actual)),
             }
         }
     }
@@ -145,8 +140,36 @@ impl<T: 'static> CompareExchange<T, &Arc<T>> for AtomicArc<T> {
         current: Option<C>,
         new: Option<&Arc<T>>,
     ) -> Result<(), Option<Guard<'static, T>>> {
-        let g = new.map(Guard::from);
-        CompareExchange::compare_exchange(self, current, g.as_ref())
+        unsafe {
+            let c = current.map_or(null_mut(), |c| find_inner_ptr(c.into().as_ptr()).cast_mut());
+            let n = new.map_or(null_mut(), |a| a.ptr.as_ptr());
+            let observed = self.ptr.load(SeqCst);
+            if !eq(observed, c) {
+                return Err(self.protect_actual(observed));
+            }
+            if eq(c, n) {
+                return Ok(());
+            }
+            if !n.is_null() {
+                ArcInner::increment(n);
+            }
+            match self.ptr.compare_exchange(c, n, SeqCst, SeqCst) {
+                Ok(before) => {
+                    if !before.is_null() {
+                        ArcInner::delayed_decrement(before);
+                    }
+                    Ok(())
+                }
+                Err(actual) => {
+                    if !n.is_null() {
+                        // Undo the speculative increment; the caller still holds `&Arc<T>`,
+                        // so the strong count remains >= 1 and cannot reach 0 here.
+                        (*n).ref_count.fetch_sub(1, Release);
+                    }
+                    Err(self.protect_actual(actual))
+                }
+            }
+        }
     }
 }
 
@@ -311,5 +334,162 @@ mod tests {
         let guard = atomic.load().unwrap();
         assert_eq!(*guard, 42);
         assert_eq!(*arc, 42);
+    }
+
+    #[test]
+    fn test_compare_exchange_arc_edges() {
+        let arc1 = Arc::new(10);
+        let arc2 = Arc::new(20);
+        let arc3 = Arc::new(30);
+        let atomic: AtomicArc<i32> = AtomicArc::new(None);
+
+        // None -> None succeeds without altering state
+        assert!(atomic
+            .compare_exchange(None::<&Arc<i32>>, None::<&Arc<i32>>)
+            .is_ok());
+        assert!(atomic.load().is_none());
+
+        // None -> Some(&arc1) increments arc1 strong count
+        assert!(atomic
+            .compare_exchange(None::<&Arc<i32>>, Some(&arc1))
+            .is_ok());
+        assert_eq!(Arc::ref_count(&arc1), 2);
+
+        // Same pointer CAS: Some(&arc1) -> Some(&arc1) leaves strong count unchanged
+        assert!(atomic.compare_exchange(Some(&arc1), Some(&arc1)).is_ok());
+        assert_eq!(Arc::ref_count(&arc1), 2);
+
+        // Mismatched same-pointer CAS returns Err(Some(current)) without altering arc2
+        let err = atomic
+            .compare_exchange(Some(&arc2), Some(&arc2))
+            .unwrap_err();
+        assert_eq!(*err.unwrap(), 10);
+        assert_eq!(Arc::ref_count(&arc2), 1);
+
+        // Mismatched distinct-pointer CAS leaves candidate strong count unchanged
+        let err = atomic
+            .compare_exchange(None::<&Arc<i32>>, Some(&arc2))
+            .unwrap_err();
+        assert_eq!(*err.unwrap(), 10);
+        assert_eq!(Arc::ref_count(&arc2), 1);
+
+        // Mismatched CAS with None candidate returns Err(Some(current))
+        let err = atomic
+            .compare_exchange(Some(&arc2), None::<&Arc<i32>>)
+            .unwrap_err();
+        assert_eq!(*err.unwrap(), 10);
+
+        // Transition Some(&arc1) -> Some(&arc2)
+        assert!(atomic.compare_exchange(Some(&arc1), Some(&arc2)).is_ok());
+        assert_eq!(Arc::ref_count(&arc2), 2);
+        assert_eq!(*atomic.load().unwrap(), 20);
+
+        // Transition Some(&arc2) -> None
+        assert!(atomic
+            .compare_exchange(Some(&arc2), None::<&Arc<i32>>)
+            .is_ok());
+        assert!(atomic.load().is_none());
+
+        // Mismatched CAS while atomic is None returns Err(None) and leaves arc3 count unchanged
+        let err = atomic
+            .compare_exchange(Some(&arc1), Some(&arc3))
+            .unwrap_err();
+        assert!(err.is_none());
+        assert_eq!(Arc::ref_count(&arc3), 1);
+    }
+
+    #[test]
+    fn test_compare_exchange_arc_contended_rollback() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::thread;
+
+        let atomic = AtomicArc::new(0usize);
+        let alt_holder = AtomicArc::new(1usize);
+        let done = AtomicBool::new(false);
+        let successes = AtomicUsize::new(0);
+        let iters = if cfg!(miri) { 25 } else { 2000 };
+
+        thread::scope(|s| {
+            let atomic_ref = &atomic;
+            let alt_ref = &alt_holder;
+            let done_ref = &done;
+            let successes_ref = &successes;
+
+            // Background flipper rapidly toggles `atomic` between two allocations so racing
+            // `compare_exchange` calls hit the post-precheck CAS-failure rollback path.
+            s.spawn(move || {
+                let a = Arc::from(&atomic_ref.load().unwrap());
+                let b = Arc::from(&alt_ref.load().unwrap());
+                let mut toggle = false;
+                while !done_ref.load(Ordering::Relaxed) {
+                    if toggle {
+                        atomic_ref.store(Some(&a));
+                    } else {
+                        atomic_ref.store(Some(&b));
+                    }
+                    toggle = !toggle;
+                }
+            });
+
+            let mut workers = Vec::new();
+            for t in 0..3 {
+                workers.push(s.spawn(move || {
+                    for i in 0..iters {
+                        let cand = Arc::new(t * 10000 + i + 2);
+                        let cur = atomic_ref.load();
+                        match atomic_ref.compare_exchange(cur.as_ref(), Some(&cand)) {
+                            Ok(()) => {
+                                successes_ref.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(_) => {
+                                // Candidate was never published, so strong count must be 1.
+                                assert_eq!(Arc::ref_count(&cand), 1);
+                            }
+                        }
+                    }
+                }));
+            }
+            let mut failed = false;
+            for w in workers {
+                if w.join().is_err() {
+                    failed = true;
+                }
+            }
+            done_ref.store(true, Ordering::Relaxed);
+            assert!(!failed, "worker thread panicked");
+        });
+
+        let _ = successes.load(Ordering::Relaxed);
+        assert!(atomic.load().is_some());
+    }
+
+    #[test]
+    fn test_compare_exchange_arc_drop_previous() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct DropTracker;
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // Replace enough distinct allocations to force SMR reclamation cycles.
+        let atomic = AtomicArc::new(DropTracker);
+        for _ in 0..128 {
+            let cur = atomic.load();
+            let next = Arc::new(DropTracker);
+            assert!(atomic.compare_exchange(cur.as_ref(), Some(&next)).is_ok());
+        }
+        assert!(atomic
+            .compare_exchange(atomic.load().as_ref(), None::<&Arc<DropTracker>>)
+            .is_ok());
+        // Additional retires to flush pending limbo entries.
+        for _ in 0..128 {
+            let tmp = Arc::new(0usize);
+            drop(tmp);
+        }
+        assert!(DROPS.load(Ordering::SeqCst) > 0);
     }
 }

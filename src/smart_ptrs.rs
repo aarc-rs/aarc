@@ -1,5 +1,4 @@
 use std::alloc::Layout;
-use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
@@ -15,8 +14,8 @@ use fast_smr::smr::{Reclaimer, ThreadContext};
 pub(crate) static RECLAIMER: Reclaimer = Reclaimer::new();
 
 thread_local! {
-    pub(crate) static CTX: RefCell<ThreadContext<'static>> = RefCell::new(
-        RECLAIMER.get_ctx(available_parallelism().map_or(8usize, NonZeroUsize::get)));
+    pub(crate) static CTX: ThreadContext<'static> =
+        RECLAIMER.get_ctx(available_parallelism().map_or(8usize, NonZeroUsize::get));
 }
 
 /// An [`Arc`]-like smart pointer that can be loaded from `AtomicArc`.
@@ -140,7 +139,7 @@ impl<'a, T> From<&Guard<'a, T>> for Arc<T> {
 
 impl<'a, T> From<&Arc<T>> for Guard<'a, T> {
     fn from(value: &Arc<T>) -> Self {
-        let guard = CTX.with_borrow(|ctx| ctx.must_protect(value.ptr));
+        let guard = CTX.with(|ctx| ctx.must_protect(value.ptr));
         Guard { guard }
     }
 }
@@ -179,7 +178,7 @@ impl<T> ArcInner<T> {
     }
 
     pub(crate) unsafe fn delayed_decrement(ptr: *mut ArcInner<T>) {
-        CTX.with_borrow(|ctx| {
+        CTX.with(|ctx| {
             ctx.retire(
                 ptr as *mut u8,
                 Layout::new::<ArcInner<T>>(),
